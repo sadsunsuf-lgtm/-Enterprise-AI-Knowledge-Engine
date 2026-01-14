@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Enterprise AI Search</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-900 text-white min-h-screen p-8">
+    <div class="max-w-2xl mx-auto">
+        <h1 class="text-3xl font-bold mb-8 text-blue-400">Knowledge Engine</h1>
+        
+        <div class="bg-slate-800 p-6 rounded-lg shadow-xl mb-8">
+            <textarea id="queryInput" class="w-full bg-slate-700 p-4 rounded border border-slate-600 mb-4" placeholder="Ask a question..."></textarea>
+            <button onclick="performSearch()" class="bg-blue-600 hover:bg-blue-500 px-6 py-2 rounded font-bold w-full transition">Search Knowledge</button>
+        </div>
+
+        <div id="results" class="space-y-4"></div>
+    </div>
+
+    <script>
+        async function performSearch() {
+            const prompt = document.getElementById('queryInput').value;
+            const resultsDiv = document.getElementById('results');
+            resultsDiv.innerHTML = "Searching...";
+
+            const response = await fetch('http://localhost:8000/search', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt: prompt, top_k: 3 })
+            });
+
+            const data = await response.json();
+            resultsDiv.innerHTML = "";
+
+            data.results.forEach(res => {
+                resultsDiv.innerHTML += `
+                    <div class="bg-slate-800 p-4 rounded border-l-4 border-blue-500">
+                        <p class="text-sm text-slate-400 mb-1">${res.metadata}</p>
+                        <p class="text-lg">${res.content}</p>
+                    </div>`;
+            });
+        }
+    </script>
+</body>
+</html>

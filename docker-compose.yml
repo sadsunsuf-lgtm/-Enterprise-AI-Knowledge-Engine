@@ -1,0 +1,55 @@
+version: '3.8'
+
+services:
+  # 1. The Database: PostgreSQL + pgvector
+  db:
+    image: ankane/pgvector:latest
+    container_name: enterprise_db
+    restart: always
+    environment:
+      POSTGRES_USER: sana_admin
+      POSTGRES_PASSWORD: 1234
+      POSTGRES_DB: knowledge_base
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sana_admin -d knowledge_base"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+ # 2. The Backend: FastAPI
+  backend:
+    build: ./backend
+    container_name: enterprise_backend
+    restart: always
+    environment:
+      # CHANGE THIS LINE BELOW:
+      - DATABASE_URL=postgresql://sana_admin:1234@db:5432/knowledge_base
+      - GROQ_API_KEY=${GROQ_API_KEY}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # 3. The Frontend: Streamlit
+  frontend:
+    build: ./frontend # Points to your frontend folder with a Dockerfile
+    container_name: enterprise_frontend
+    restart: always
+    environment:
+      - BACKEND_URL=http://backend:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+
+networks:
+  default:
+    name: ai_network
