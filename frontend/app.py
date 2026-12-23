@@ -1,205 +1,185 @@
-import streamlit as st
+"""The page of the knowledge engine. Run with: streamlit run app.py"""
+import os
+
 import requests
+import streamlit as st
 
-# 1. Page Configuration
-st.set_page_config(
-    page_title="Enterprise AI Engine",
-    page_icon="🤖",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").rstrip("/")
 
-# 2. Get Backend URL from secrets.toml
-try:
-    backend_url = st.secrets["BACKEND_URL"]
-except Exception:
-    st.error("Missing BACKEND_URL in .streamlit/secrets.toml")
-    st.stop()
 
-# 3. Forced CSS Styles
-st.markdown("""
-    <style>
-    .stApp { background-color: #0e1117; }
-    .stTextInput > div > div > input {
-        background-color: #1e2130 !important;
-        color: white !important;
-        border: 1px solid #3d4455 !important;
-    }
-    .result-card {
-        background-color: #1e2130;
-        padding: 20px;
-        border-radius: 12px;
-        border-left: 6px solid #007bff;
-        margin-bottom: 15px;
-        box-shadow: 0 4px 6px rgba(0,0,0,0.3);
-        color: white;
-    }
-    .metadata-tag {
-        font-size: 0.75rem;
-        color: #007bff;
-        letter-spacing: 1px;
-        font-weight: 700;
-        margin-bottom: 8px;
-    }
-    .ai-answer-box {
-        background-color: #262730;
-        padding: 25px;
-        border-radius: 10px;
-        border: 1px solid #4a4a4a;
-        margin-bottom: 15px;
-        line-height: 1.7;
-        font-size: 1.1rem;
-        color: #f0f0f0;
-    }
-    .file-tag {
-        background-color: #007bff22;
-        border: 1px solid #007bff;
-        padding: 2px 8px;
-        border-radius: 5px;
-        font-size: 0.8rem;
-        margin: 2px;
-        display: inline-block;
-    }
-    .about-section {
-        background-color: #161b22;
-        padding: 20px;
-        border-radius: 10px;
-        border: 1px solid #30363d;
-        margin-top: 50px;
-    }
-    </style>
-    """, unsafe_allow_html=True)
+class BackendError(Exception):
+    """The text is safe to show to users."""
 
-# 4. Sidebar - Knowledge Management & Inventory
-with st.sidebar:
-    st.title("🤖 AI Control")
-    st.status("System Online", state="complete")
-    
-    st.markdown("---")
-    st.header("📥 Add Knowledge")
-    
-    uploaded_file = st.file_uploader(
-        "Upload Documents", 
-        type=["txt", "pdf", "docx"],
-        help="Supports text, PDF, and Microsoft Word formats."
-    )
-    
-    if uploaded_file is not None:
-        if st.button("Save to AI Memory", use_container_width=True):
-            with st.spinner("Processing document..."):
-                try:
-                    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-                    resp = requests.post(f"{backend_url}/upload-document", files=files)
-                    
-                    if resp.status_code == 200:
-                        st.success(f"Learned: {uploaded_file.name}")
-                        st.rerun()
-                    else:
-                        st.error(f"Error: {resp.json().get('detail', 'Upload failed')}")
-                except Exception as e:
-                    st.error(f"Error: {e}")
 
-    st.markdown("---")
-    st.header("📁 Memorized Files")
+def call(method, path, password=None, **options):
+    """Sends a request to the backend and returns its answer."""
     try:
-        files_resp = requests.get(f"{backend_url}/list-files")
-        if files_resp.status_code == 200:
-            file_list = files_resp.json()
-            if file_list:
-                for f in file_list:
-                    st.markdown(f'<span class="file-tag">📄 {f}</span>', unsafe_allow_html=True)
-            else:
-                st.caption("No files in database yet.")
-    except:
-        st.caption("Unable to load file list.")
+        response = requests.request(
+            method, BACKEND_URL + path, timeout=300,
+            headers={"Authorization": f"Bearer {password or st.session_state.password}"}, **options,
+        )
+    except UnicodeError:
+        raise BackendError("The password is not correct.")
+    except requests.RequestException:
+        raise BackendError("The backend can't be reached. Please check that it is running.")
+    if response.ok:
+        return response.json()
+    if response.status_code == 401:
+        st.session_state.pop("password", None)
+    try:
+        detail = response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        detail = None
+    raise BackendError(detail if isinstance(detail, str) else "Something went wrong. Please try again.")
 
-    st.markdown("---")
-    st.header("⚙️ Database Tools")
-    if st.button("🗑️ Clear All Knowledge", use_container_width=True):
-        try:
-            resp = requests.delete(f"{backend_url}/clear-database")
-            if resp.status_code == 200:
-                st.success("Database wiped clean!")
+
+def plain(text):
+    """Shows text as it is, without Markdown or formulas."""
+    for sign in "\\`*_{}[]<>#$~|:":
+        text = text.replace(sign, "\\" + sign)
+    return text
+
+
+def show_login():
+    with st.form("login"):
+        password = st.text_input("Password", type="password")
+        if st.form_submit_button("Open", type="primary"):
+            if not password.strip():
+                st.warning("Please enter the password.")
+                return
+            try:
+                call("GET", "/documents", password=password)
+            except BackendError as error:
+                st.error(str(error))
+            else:
+                st.session_state.password = password
                 st.rerun()
-        except Exception as e:
-            st.error(f"Error clearing DB: {e}")
-    
-    st.info(f"Backend: {backend_url}")
 
-# 5. Main UI (RAG Search)
-st.title("🧠 Enterprise AI Knowledge Engine")
-st.markdown("<p style='color: #808495;'>Secure RAG Pipeline using Llama 3 & PGVector</p>", unsafe_allow_html=True)
 
-query = st.text_input(
-    label="Search Box",
-    placeholder="Ask a question about your documents...",
-    label_visibility="collapsed"
-)
+def show_upload():
+    st.header("Add documents")
+    # A new key empties the upload box after the files are saved
+    box = st.session_state.setdefault("upload_box", 0)
+    files = st.file_uploader(
+        "PDF, Word or text files, up to 20 MB each", type=["pdf", "docx", "txt"],
+        accept_multiple_files=True, key=f"files_{box}",
+    )
+    st.caption("A file with the same name replaces the old version.")
+    if files and st.button("Save", type="primary"):
+        messages = []
+        with st.spinner("Reading the documents..."):
+            for file in files:
+                try:
+                    saved = call("POST", "/documents", files={"file": (file.name, file.getvalue())})
+                    messages.append((True, f"{file.name} was {'replaced' if saved['replaced'] else 'saved'}."))
+                except BackendError as error:
+                    messages.append((False, f"{file.name}: {error}"))
+        st.session_state.messages = messages
+        st.session_state.upload_box = box + 1
+        st.rerun()
+    for good, message in st.session_state.pop("messages", []):
+        (st.success if good else st.error)(plain(message))
 
-if query:
-    with st.spinner("🤖 Consulting internal documents..."):
+
+def show_documents(documents):
+    st.header("Saved documents")
+    if not documents:
+        st.caption("Nothing saved yet.")
+        return
+    for document in documents:
+        name, button = st.columns([4, 1], vertical_alignment="center")
+        name.text(document["name"])
+        if button.button("✕", key=f"delete_{document['id']}", help="Delete this document"):
+            remove(f"/documents/{document['id']}", f"{document['name']} was deleted.")
+    with st.popover("Delete all documents"):
+        st.write("This can't be undone.")
+        if st.button("Yes, delete all"):
+            remove("/documents", "All documents were deleted.")
+
+
+def remove(path, message):
+    try:
+        call("DELETE", path)
+        st.session_state.messages = [(True, message)]
+        st.session_state.pop("result", None)
+    except BackendError as error:
+        st.session_state.messages = [(False, str(error))]
+    st.rerun()
+
+
+def show_answer(result):
+    st.subheader(plain(result["question"]))
+    # Images are switched off, because a document could use them to send data to another website
+    st.markdown(result["answer"].replace("$", "\\$").replace("![", "!\\["))
+    used = [source for source in result["sources"] if source["cited"]]
+    other = [source for source in result["sources"] if not source["cited"]]
+    if used:
+        st.markdown("**Sources**")
+        for source in used:
+            show_source(source)
+    if other:
+        with st.expander("Other parts that the search found"):
+            for source in other:
+                show_source(source)
+    st.download_button("Download the answer", as_text(result), file_name="answer.txt", on_click="ignore")
+
+
+def place(source):
+    return source["name"] + (f", page {source['page']}" if source["page"] else "")
+
+
+def show_source(source):
+    with st.container(border=True):
+        st.markdown(f"**\\[{source['number']}\\] {plain(place(source))}**")
+        st.text(source["text"])
+
+
+def as_text(result):
+    sources = "\n".join(f"[{s['number']}] {place(s)}" for s in result["sources"] if s["cited"])
+    return f"Question: {result['question']}\n\n{result['answer']}\n\nSources:\n{sources or 'None'}\n"
+
+
+def main():
+    st.set_page_config(page_title="Enterprise AI Knowledge Engine", page_icon="🧠", layout="wide")
+    st.title("🧠 Enterprise AI Knowledge Engine")
+    st.caption("Ask questions about your documents and see the text behind each answer.")
+    if "password" not in st.session_state:
+        show_login()
+        return
+
+    try:
+        documents = call("GET", "/documents")
+    except BackendError as error:
+        st.error(str(error))
+        st.button("Try again")
+        return
+    with st.sidebar:
+        show_upload()
+        show_documents(documents)
+        if st.button("Log out"):
+            st.session_state.clear()
+            st.rerun()
+
+    with st.form("question_form"):
+        question = st.text_input("Your question", placeholder="How many days of leave do employees get?", max_chars=1000).strip()
+        asked = st.form_submit_button("Ask", type="primary", disabled=not documents)
+    st.caption("The parts that fit your question are sent to Groq, which writes the answer.")
+    if not documents:
+        st.info("Add a document on the left to start.")
+        return
+    if asked:
+        st.session_state.pop("result", None)
+        if len(question) < 3:
+            st.warning("Please enter a question.")
+            return
         try:
-            response = requests.post(
-                f"{backend_url}/ask-ai",
-                json={"prompt": query}
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                answer = data.get("answer", "No answer generated.")
-                sources = data.get("sources", [])
+            with st.spinner("Searching the documents..."):
+                st.session_state.result = {"question": question, **call("POST", "/ask", json={"question": question})}
+        except BackendError as error:
+            st.error(str(error))
+    if "result" in st.session_state:
+        show_answer(st.session_state.result)
 
-                # Professional Metrics Bar
-                st.markdown("### 🤖 AI Response")
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Context Chunks", len(sources))
-                m2.metric("Retrieval", "Semantic")
-                m3.metric("Brain", "Llama 3.3")
 
-                # Display the AI's response
-                st.markdown(f'<div class="ai-answer-box">{answer}</div>', unsafe_allow_html=True)
-
-                # 🚀 NEW: Download Button for the AI response
-                st.download_button(
-                    label="📥 Download Answer as Text",
-                    data=answer,
-                    file_name=f"ai_response_{uploaded_file.name if uploaded_file else 'query'}.txt",
-                    mime="text/plain",
-                )
-
-                # Display Sources in an Expander
-                with st.expander("📚 View Supporting Context"):
-                    if sources:
-                        for source in set(sources): 
-                            st.markdown(f"""
-                                <div class="result-card">
-                                    <div class="metadata-tag">SOURCE: {source}</div>
-                                    <div class="content-text" style="color: #adb5bd; font-style: italic;">
-                                        Relevant data retrieved and analyzed for accuracy.
-                                    </div>
-                                </div>
-                            """, unsafe_allow_html=True)
-                    else:
-                        st.write("No specific documents were referenced.")
-            else:
-                st.error(f"Backend Error: {response.json().get('detail', 'Unknown error')}")
-
-        except Exception as e:
-            st.error(f"Cannot connect to Backend: {e}")
-
-# 🚀 NEW: About the Project Section
-st.markdown("""
-    <div class="about-section">
-        <h4 style='color: #007bff; margin-top: 0;'>About this System</h4>
-        <p style='font-size: 0.9rem; color: #adb5bd;'>
-            This is a <b>Retrieval-Augmented Generation (RAG)</b> engine designed for enterprise privacy. 
-            It processes documents by breaking them into 1200-character chunks with a 200-character sliding 
-            overlap to maintain contextual integrity. Vectors are stored in a high-performance database 
-            using <b>PGVector</b>, enabling sub-second semantic search.
-        </p>
-        <code style='color: #f0f0f0; background-color: transparent;'>Stack: FastAPI | Streamlit | PostgreSQL | Llama 3.3 (Groq LPUs)</code>
-    </div>
-    """, unsafe_allow_html=True)
-
-st.markdown("---")
-st.caption("Enterprise Knowledge Engine | Powered by PostgreSQL & LPUs")
+if __name__ == "__main__":
+    main()

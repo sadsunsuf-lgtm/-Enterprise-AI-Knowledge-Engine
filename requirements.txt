@@ -1,13 +1,2 @@
-fastapi[standard]
-uvicorn
-streamlit
-requests
-groq
-python-dotenv
-sqlalchemy
-psycopg2-binary
-pgvector
-pypdf2
-python-docx
-python-multipart
-pydantic>=2.0
+-r backend/requirements.txt
+-r frontend/requirements.txt

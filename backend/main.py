@@ -1,194 +1,130 @@
-import os
-import io
-from typing import List, Optional
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
+"""The API of the knowledge engine. Every route except /health needs the password."""
+import hashlib
+import hmac
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from dotenv import load_dotenv
-from groq import Groq
-from PyPDF2 import PdfReader
-from docx import Document as DocxDocument
 
-# Local file imports
-from database import get_db, engine
-import models
-from ai_utils import get_embedding
+from ai_utils import AnswerError, cited_numbers, get_embeddings, write_answer
+from database import get_db, init_db
+from documents import FileError, make_chunks
+from models import Chunk, Document
+from settings import MAX_FILE_MB, app_password
 
-# 1. Load Secrets and Configuration
-load_dotenv()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-if not GROQ_API_KEY:
-    print("❌ ERROR: GROQ_API_KEY not found in .env file")
+@asynccontextmanager
+async def lifespan(_):
+    app_password()  # Stop at once if there is no password
+    init_db()
+    yield
 
-client = Groq(api_key=GROQ_API_KEY)
 
-# 2. Initialize FastAPI App
-app = FastAPI(title="Enterprise AI Knowledge Engine")
+app = FastAPI(title="Enterprise AI Knowledge Engine", lifespan=lifespan)
+bearer = HTTPBearer(auto_error=False)
 
-# 3. Configure CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# 4. Initialize Database Tables
-models.Base.metadata.create_all(bind=engine)
+def check_password(login: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    if not login or not hmac.compare_digest(login.credentials.encode(), app_password().encode()):
+        raise HTTPException(401, "The password is not correct.")
 
-# 5. Pydantic Models
-class DocumentQuery(BaseModel):
-    prompt: str = Field(..., min_length=3)
-    top_k: Optional[int] = Field(default=3, ge=1, le=10)
 
-# 6. Helper Functions
+protected = [Depends(check_password)]
 
-def extract_text(file_extension: str, file_bytes: bytes) -> str:
-    text = ""
+
+class Question(BaseModel):
+    question: str = Field(min_length=3, max_length=1000)
+    sources: int = Field(default=5, ge=1, le=10)
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {"status": "ok"}
+
+
+@app.get("/documents", dependencies=protected)
+def list_documents(db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(Document.id, Document.name, func.count(Chunk.id).label("parts"))
+        .outerjoin(Chunk).group_by(Document.id).order_by(func.lower(Document.name))
+    )
+    return [dict(row._mapping) for row in rows]
+
+
+@app.post("/documents", dependencies=protected, status_code=201)
+def upload_document(file: UploadFile = File(), db: Session = Depends(get_db)):
+    """Saves a file. A new version of a file replaces the old one with the same name."""
+    name = (file.filename or "").replace("\x00", "").strip()
+    if not name or len(name) > 255:
+        raise HTTPException(400, "The file name is missing or too long.")
+    data = file.file.read(MAX_FILE_MB * 1024 * 1024 + 1)
+    if len(data) > MAX_FILE_MB * 1024 * 1024:
+        raise HTTPException(413, f"This file is too large. The limit is {MAX_FILE_MB} MB.")
+
+    fingerprint = hashlib.sha256(data).hexdigest()
+    same = db.scalar(select(Document).where(Document.fingerprint == fingerprint))
+    if same:
+        raise HTTPException(409, f"This file is already saved as {same.name}.")
     try:
-        if file_extension == ".txt":
-            text = file_bytes.decode("utf-8")
-        elif file_extension == ".pdf":
-            pdf_reader = PdfReader(io.BytesIO(file_bytes))
-            for page in pdf_reader.pages:
-                extracted = page.extract_text()
-                if extracted:
-                    text += extracted + "\n"
-        elif file_extension == ".docx":
-            doc = DocxDocument(io.BytesIO(file_bytes))
-            for para in doc.paragraphs:
-                text += para.text + "\n"
-    except Exception as e:
-        print(f"Extraction error: {e}")
-    return text
+        chunks = make_chunks(name, data)
+    except FileError as error:
+        raise HTTPException(400, str(error))
 
-def chunk_text_with_overlap(text: str, chunk_size: int = 1200, overlap: int = 200) -> List[str]:
-    """
-    Splits text into overlapping parts. 
-    chunk_size: Total characters per chunk.
-    overlap: How many characters to repeat from the previous chunk.
-    """
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end]
-        chunks.append(chunk)
-        # Move the start pointer forward by (size - overlap)
-        start += (chunk_size - overlap)
-        
-        # Prevent infinite loop if overlap is larger than size
-        if chunk_size <= overlap:
-            break
-            
-    return chunks
-
-# 7. API Routes
-
-@app.get("/")
-def read_root():
-    return {"status": "Database is up, API is ready"}
-
-@app.post("/upload-document")
-async def upload_document(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    vectors = get_embeddings([content for _, content in chunks])
+    replaced = db.execute(delete(Document).where(Document.name == name)).rowcount > 0
+    db.add(Document(name=name, fingerprint=fingerprint, chunks=[
+        Chunk(page=page, content=content, embedding=vector)
+        for (page, content), vector in zip(chunks, vectors, strict=True)
+    ]))
     try:
-        file_ext = os.path.splitext(file.filename)[1].lower()
-        if file_ext not in [".txt", ".pdf", ".docx"]:
-            raise HTTPException(status_code=400, detail="Unsupported file format")
-
-        file_bytes = await file.read()
-        full_text = extract_text(file_ext, file_bytes)
-
-        if not full_text.strip():
-            raise HTTPException(status_code=400, detail="File is empty or could not be read")
-
-        # 🚀 NEW: Create overlapping chunks
-        # Size 1200 characters with 200 characters of context from the previous part
-        chunks = chunk_text_with_overlap(full_text, chunk_size=1200, overlap=200)
-
-        for i, chunk_content in enumerate(chunks):
-            # Generate embedding for this specific chunk
-            vector = get_embedding(chunk_content)
-            
-            new_chunk = models.KnowledgeChunk(
-                content=chunk_content,
-                metadata_info=f"{file.filename} (Part {i+1})",
-                embedding=vector
-            )
-            db.add(new_chunk)
-        
         db.commit()
-        return {"status": "success", "filename": file.filename, "chunks_created": len(chunks)}
-        
-    except Exception as e:
-        db.rollback()
-        print(f"Upload Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except IntegrityError:
+        raise HTTPException(409, "This file was just uploaded by someone else.")
+    return {"name": name, "parts": len(chunks), "replaced": replaced}
 
-@app.post("/ask-ai")
-def ask_ai(query: DocumentQuery, db: Session = Depends(get_db)):
+
+@app.delete("/documents/{document_id}", dependencies=protected)
+def delete_document(document_id: int, db: Session = Depends(get_db)):
+    deleted = db.execute(delete(Document).where(Document.id == document_id)).rowcount
+    db.commit()
+    if not deleted:
+        raise HTTPException(404, "This file does not exist any more.")
+    return {"deleted": deleted}
+
+
+@app.delete("/documents", dependencies=protected)
+def delete_all_documents(db: Session = Depends(get_db)):
+    deleted = db.execute(delete(Document)).rowcount
+    db.commit()
+    return {"deleted": deleted}
+
+
+@app.post("/ask", dependencies=protected)
+def ask(query: Question, db: Session = Depends(get_db)):
+    question = query.question.replace("\x00", "")
+    vector = get_embeddings([question])[0]
+    found = db.execute(
+        select(Document.name, Chunk.page, Chunk.content)
+        .join(Chunk.document).order_by(Chunk.embedding.cosine_distance(vector)).limit(query.sources)
+    ).all()
+    if not found:
+        return {"answer": "There are no documents yet. Please upload one first.", "sources": []}
+    db.rollback()  # Give the connection back while the AI writes
+
     try:
-        # 1. Vector Search
-        query_vector = get_embedding(query.prompt)
-        results = db.query(models.KnowledgeChunk).order_by(
-            models.KnowledgeChunk.embedding.cosine_distance(query_vector)
-        ).limit(query.top_k).all()
-        
-        if not results:
-            return {"answer": "I couldn't find any information in the database to answer that.", "sources": []}
-
-        # 2. Prepare Context (Now with much smaller, more accurate chunks)
-        context = "\n---\n".join([r.content for r in results])
-        
-        system_prompt = f"""
-        You are a professional corporate AI assistant. 
-        Use the following retrieved context to answer the user's question accurately.
-        If the answer isn't in the context, politely say you don't have that information.
-        
-        CONTEXT:
-        {context}
-        """
-        
-        # 3. AI Generation with Error Catching
-        try:
-            completion = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": query.prompt}
-                ]
-            )
-        except Exception as groq_err:
-            print(f"Groq API Error: {groq_err}")
-            raise HTTPException(status_code=502, detail=f"AI Provider Error: {str(groq_err)}")
-        
-        return {
-            "answer": completion.choices[0].message.content,
-            "sources": [r.metadata_info for r in results]
-        }
-    except HTTPException as he:
-        raise he
-    except Exception as e:
-        print(f"System Error: {e}")
-        raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
-
-@app.get("/list-files")
-def list_files(db: Session = Depends(get_db)):
-    # Get distinct filenames (stripping the "Part X" we added)
-    raw_files = db.query(models.KnowledgeChunk.metadata_info).distinct().all()
-    # Clean up names for the UI
-    unique_files = set([f[0].split(" (Part")[0] for f in raw_files])
-    return list(unique_files)
-
-@app.delete("/clear-database")
-def clear_database(db: Session = Depends(get_db)):
-    try:
-        db.query(models.KnowledgeChunk).delete()
-        db.commit()
-        return {"status": "success", "message": "Database cleared!"}
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        answer = write_answer(question, [f"{row.name}\n{row.content}" for row in found])
+    except AnswerError as error:
+        raise HTTPException(502, str(error))
+    cited = cited_numbers(answer)
+    return {
+        "answer": answer,
+        "sources": [
+            {"number": number, "name": row.name, "page": row.page, "text": row.content, "cited": number in cited}
+            for number, row in enumerate(found, 1)
+        ],
+    }

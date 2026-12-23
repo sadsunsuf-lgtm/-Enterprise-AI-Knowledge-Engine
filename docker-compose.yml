@@ -1,55 +1,55 @@
-version: '3.8'
+# Start with: docker compose up --build
+# All ports are open only on this computer (127.0.0.1)
+name: knowledge-engine
 
 services:
-  # 1. The Database: PostgreSQL + pgvector
   db:
-    image: ankane/pgvector:latest
-    container_name: enterprise_db
-    restart: always
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: sana_admin
-      POSTGRES_PASSWORD: 1234
+      POSTGRES_USER: knowledge
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the .env file}
       POSTGRES_DB: knowledge_base
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - knowledge_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sana_admin -d knowledge_base"]
+      test: ["CMD-SHELL", "pg_isready -U knowledge -d knowledge_base"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
- # 2. The Backend: FastAPI
   backend:
     build: ./backend
-    container_name: enterprise_backend
-    restart: always
+    restart: unless-stopped
     environment:
-      # CHANGE THIS LINE BELOW:
-      - DATABASE_URL=postgresql://sana_admin:1234@db:5432/knowledge_base
-      - GROQ_API_KEY=${GROQ_API_KEY}
+      DB_HOST: db
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the .env file}
+      APP_PASSWORD: ${APP_PASSWORD:?Set APP_PASSWORD in the .env file}
+      GROQ_API_KEY: ${GROQ_API_KEY:?Set GROQ_API_KEY in the .env file}
+      GROQ_MODEL: ${GROQ_MODEL:-}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
-  # 3. The Frontend: Streamlit
   frontend:
-    build: ./frontend # Points to your frontend folder with a Dockerfile
-    container_name: enterprise_frontend
-    restart: always
+    build: ./frontend
+    restart: unless-stopped
     environment:
-      - BACKEND_URL=http://backend:8000
+      BACKEND_URL: http://backend:8000
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
-  postgres_data:
-
-networks:
-  default:
-    name: ai_network
+  knowledge_data:

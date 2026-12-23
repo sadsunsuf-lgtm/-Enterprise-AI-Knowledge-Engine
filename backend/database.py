@@ -1,30 +1,25 @@
-import os
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker, declarative_base
-from dotenv import load_dotenv
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-load_dotenv()
+from settings import database_url
 
-# The URL for Docker networking using your password '1234'
-DATABASE_URL = os.getenv(
-    "DATABASE_URL", 
-    "postgresql://sana_admin:1234@db:5432/knowledge_base"
-)
+engine = create_engine(database_url(), pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine)
 
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
 
-# NEW: This function enables the vector extension in Postgres
+class Base(DeclarativeBase):
+    pass
+
+
 def init_db():
-    with engine.connect() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        conn.commit()
-        print("✅ Vector extension enabled!")
+    """Prepares a new database: first the vector extension, then the tables that need it."""
+    import models  # noqa: F401  (adds the tables to Base)
+
+    with engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    Base.metadata.create_all(engine)
+
 
 def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    with SessionLocal() as session:
+        yield session
